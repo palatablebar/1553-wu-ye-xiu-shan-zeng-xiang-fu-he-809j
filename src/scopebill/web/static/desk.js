@@ -5,7 +5,7 @@ const code = document.body.dataset.endpoint;
 const endpoint = `/api/${code}`;
 const nav = [...document.querySelectorAll('[data-stage]')];
 let currentBatch = null;
-const order = {key:'单号',zone:'作业区',estimate:'估计',interval:'估计区间',state:'处置',cost:'用量',reason:'原因码',evidence:'处理依据',drivers:'主要影响项',missing:'缺测量',hits:'命中规则'};
+const order = {key:'单号',zone:'作业区',revision:'认定版次',estimate:'估计',interval:'估计区间',state:'处置',cost:'用量',reason:'原因码',evidence:'处理依据',drivers:'主要影响项',missing:'缺测量',hits:'命中规则'};
 const visibleOrder = ['key','zone','estimate','state','cost'];
 let ledger;
 let focus = 6;
@@ -150,10 +150,24 @@ function showQueue() {
     if (!ledger) return;
     const sought = byId('filter').value.trim().toLocaleLowerCase('zh-CN');
     const state = byId('status-filter').value;
-    const rows = ledger.rows.filter(item => (!state || item.state === state) &&
-          (!sought || [item.key,item.zone,item.reason,item.evidence].some(text => text.toLocaleLowerCase('zh-CN').includes(sought))));
+    const matchesSearch = item => !sought || [item.key,item.zone,item.reason,item.evidence]
+        .filter(Boolean).some(text => String(text).toLocaleLowerCase('zh-CN').includes(sought));
+    const rows = ledger.rows.filter(item => (!state || item.state === state) && matchesSearch(item));
+    const isolated = (ledger.isolated_orders ?? []).filter(item =>
+        (!state || item.state === state) && matchesSearch(item));
     byId('row-count').textContent = `${rows.length}/${ledger.rows.length} 条`;
     byId('work-rows').replaceChildren(rows.length ? rowsTable(rows,visibleOrder,{labels:order,choose:inspect}) : node('p','当前条件下没有匹配单据','empty'));
+    const isolatedBox = byId('isolated-rows');
+    isolatedBox.hidden = isolated.length === 0;
+    if (isolated.length) {
+        const title = node('p', `当班隔离单 ${isolated.length} 张 · 已列明原因且不占复量工位`, 'empty');
+        const table = rowsTable(isolated, ['key','zone','state','reason','cost','evidence'], {
+            labels: {...order, cost: '工位用量', evidence: '处置依据'}
+        });
+        isolatedBox.replaceChildren(title, table);
+    } else {
+        isolatedBox.replaceChildren();
+    }
 }
 
 function redraw(data) {

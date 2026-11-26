@@ -69,7 +69,8 @@ def read_assay(document):
     return ScopebillRecord(key, cohort, day, received, revision, result_day, outcome, observed, **measurements)
 
 
-def decode(documents, as_of):
+def decode_with_versions(documents, as_of):
+    """Decode rows and retain every accepted arrival for window-specific selection."""
     issues = []
     accepted = defaultdict(list)
     seen = 0
@@ -101,13 +102,27 @@ def decode(documents, as_of):
             issues.append(Issue(index, key, 'revision', code))
     survivors.sort(key=lambda row: (row.day, row.key))
     issues.sort(key=lambda row: row.source_row)
-    return DecodeResult(tuple(survivors), tuple(issues), seen)
+    groups = {key: tuple(items) for key, items in sorted(accepted.items())}
+    result = DecodeResult(tuple(survivors), tuple(issues), seen, groups)
+    return result, groups
+
+
+def decode(documents, as_of):
+    return decode_with_versions(documents, as_of)[0]
+
 
 
 def load_samples(batch, as_of):
     if type(as_of) is not int or not 0 <= as_of <= 3650:
         raise ValueError('截止日应为有效的整数工作日')
     return decode(batch, as_of)
+
+
+def load_version_book(batch, as_of):
+    """Load the current decode plus all accepted arrivals for sealed windows."""
+    if type(as_of) is not int or not 0 <= as_of <= 3650:
+        raise ValueError('截止日应为有效的整数工作日')
+    return decode_with_versions(batch, as_of)
 
 
 def profile_intake(batch):

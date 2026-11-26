@@ -54,8 +54,9 @@
   <div class="filters">
     <label for="filter">查单</label><input type="search" id="filter" placeholder="单号、作业区、原因">
     <label for="status-filter" class="sr-only">处置状态</label>
-    <select id="status-filter"><option value="">全部处置</option><option>已分派</option><option>候补</option><option>暂停</option><option>人工判读</option><option>观察</option></select>
+    <select id="status-filter"><option value="">全部处置</option><option>已分派</option><option>候补</option><option>暂停</option><option>人工判读</option><option>观察</option><option>隔离</option></select>
   </div>
+  <div id="isolated-rows" class="table-scroll" hidden></div>
   <div id="work-rows" class="table-scroll"></div>
 </section>
 <section id="detail" class="panel inspector" aria-labelledby="detail-title">

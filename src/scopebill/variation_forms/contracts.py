@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 FIELDS = {'extra_pct': ('增项金额占比', '%', 2, 90),
  'revisions': ('工程量签单修订', '次', 0, 14),
@@ -55,3 +55,10 @@ class DecodeResult:
     entries: tuple[ScopebillRecord, ...]
     issues: tuple[Issue, ...]
     source_rows: int
+    # Accepted arrivals grouped by key.  Excluded from equality so the stable
+    # three-field result contract remains unchanged for existing callers.
+    version_groups: object | None = field(default=None, compare=False, repr=False)
+
+    @property
+    def groups(self):
+        return self.version_groups or {}

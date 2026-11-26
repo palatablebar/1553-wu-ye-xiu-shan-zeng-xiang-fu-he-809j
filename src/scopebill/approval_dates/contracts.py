@@ -66,3 +66,36 @@ class Chronology:
         keys.extend(key for key, _ in self.excluded)
         if len(keys) != total or len(set(keys)) != len(keys):
             raise ArithmeticError('分窗单据遗失或重复')
+
+
+@dataclass(frozen=True, slots=True)
+class VersionTrace:
+    """The revision recognized when one order was claimed by a window."""
+
+    key: str
+    claimed_by: str
+    cutoff: int
+    inclusive_cutoff: bool
+    assigned_window: str | None
+    source_row: int | None
+    revision: int | None
+    status: str
+    reason: str | None
+    candidate_rows: tuple[int, ...]
+    candidate_revisions: tuple[int, ...]
+    locked_from_earlier_window: bool = False
+
+    def as_evidence(self):
+        names = {'train': '拟合', 'calibration': '校准', 'replay': '回放', 'live': '当班'}
+        return {
+            '单号': self.key,
+            '核对段': names.get(self.claimed_by, self.claimed_by),
+            '认定窗口': names.get(self.assigned_window or '', self.assigned_window or '窗口外'),
+            '封窗截止': self.cutoff,
+            '认定版次': self.revision if self.revision is not None else '—',
+            '来源行': self.source_row if self.source_row is not None else '—',
+            '候选版次': '/'.join(map(str, self.candidate_revisions)) or '—',
+            '状态': '整单隔离' if self.status == 'CONFLICT' else ('采用' if self.status == 'SELECTED' else '窗口隔离'),
+            '原因': self.reason or '—',
+            '跨窗锁定': '是' if self.locked_from_earlier_window else '否',
+        }

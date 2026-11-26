@@ -1,5 +1,6 @@
 from .operating_ledger import operating_ledger
 from collections import Counter, defaultdict
+from dataclasses import replace
 from math import exp, isfinite
 
 from .contracts import RuleNotice, Job, Plan, Policy, RISK_CUTOFF
@@ -111,8 +112,9 @@ def allocate(assessments, attention, policy):
     return Plan(tuple(handoff),policy.capacity,balance,tuple(sorted(allocation.items())))
 
 
-def plan_jobs(assessments, attention, capacity, mode='balanced'):
-    return allocate(assessments, frozenset(attention), Policy.select(capacity, mode))
+def plan_jobs(assessments, attention, capacity, mode='balanced', isolated=()):
+    plan = allocate(assessments, frozenset(attention), Policy.select(capacity, mode))
+    return replace(plan, isolated=tuple(isolated))
 
 
 def action_evidence(plan):

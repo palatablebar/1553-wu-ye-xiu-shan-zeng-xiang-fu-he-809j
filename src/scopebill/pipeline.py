@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 import json
 from pathlib import Path
 
@@ -81,17 +81,32 @@ def replay_metrics(report):
     return result
 
 
-def worksheet(documents, as_of):
+def worksheet_versions(documents, as_of):
     if type(as_of)!=int or as_of < 91 or as_of > 3650:
         raise ValueError('工日参数必须为 91–3650')
     if not isinstance(documents, (tuple,list)) or len(documents)==0 or len(documents)>2500:
         raise ValueError('需要有效的单据列表，最多 2500 行')
-    base = intake_service.load_samples(documents,as_of)
+    intake, version_groups = intake_service.load_version_book(documents,as_of)
     rule = window_contract.WindowRule.standard(allow_censor=False)
-    release = cohort_service.build_windows(base.entries,replace(rule,as_of=as_of))
-    cohort_service.model_inputs(release)
+    release, version_traces = cohort_service.build_versioned_windows(
+        version_groups, replace(rule,as_of=as_of)
+    )
+    if len(release.train) < 16:
+        raise ValueError('至少需要 16 条在拟合期内成熟的记录')
+    if not release.calibration:
+        raise ValueError('校准期没有可用结果')
+    if not release.replay:
+        raise ValueError('回放期没有可用结果')
     stat = feature_service.fit_features(release.train)
-    return base,release,stat
+    return intake,release,stat,version_groups,version_traces
+
+
+def worksheet(documents, as_of):
+    intake, release, stat, _, _ = worksheet_versions(documents, as_of)
+    # Preserve the original helper contract: an empty open shift is an error
+    # unless the caller separately renders version-isolation notices.
+    cohort_service.model_inputs(release)
+    return intake,release,stat
 
 
 def calibrate_cell(source, oversight):
@@ -106,7 +121,12 @@ def calibrate_cell(source, oversight):
 
 
 def execute(documents, capacity=12, mode='balanced', *, as_of=96):
-    intake, windows, state = worksheet(documents,as_of)
+    intake, windows, state, version_groups, version_traces = worksheet_versions(documents,as_of)
+    live_isolated = cohort_service.live_version_isolations(
+        version_groups, replace(window_contract.WindowRule.standard(allow_censor=False), as_of=as_of)
+    )
+    if not windows.live and not live_isolated:
+        raise ValueError('当班时段没有可用单据')
     features = feature_service.transform_windows(windows,state)
     kernel, fitted_calibration, (recent, shift) = calibrate_cell(features, state)
     evaluated = recent[1]
@@ -114,12 +134,17 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     previous=monitor_service.fit_baseline(features.train,state.fingerprint)
     drift=monitor_service.scan_current(previous,features.live,state.fingerprint)
     coverage=monitor_service.coverage_by_group(features.calibration,features.live)
-    allocation=dispatch_service.plan_jobs(checked_live,drift.domain,capacity,mode)
-    closed=audit_service.close_batch(documents,intake,windows,allocation,state.fingerprint,kernel.name,mode)
+    allocation=dispatch_service.plan_jobs(
+        checked_live,drift.domain,capacity,mode,isolated=live_isolated
+    )
+    closed=audit_service.close_batch(
+        documents,intake,windows,allocation,state.fingerprint,kernel.name,mode,
+        known_key_count=len(version_groups),live_isolated=live_isolated,
+    )
     performance=calibration_service.performance(evaluated)
     states = dict(closed.totals.states)
     overview = [
-        {'label': '当班增项签单', 'value': len(allocation.jobs)},
+        {'label': '当班增项签单', 'value': len(allocation.jobs) + len(live_isolated)},
         {'label': '已分派', 'value': states.get('已分派', 0)},
         {'label': '候补', 'value': states.get('候补', 0)},
         {'label': '暂停及人工判读', 'value': states.get('暂停', 0) + states.get('人工判读', 0)},
@@ -127,6 +152,14 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     ]
     vectors = {item.key: item for item in features.live}
     row_list = rows_for(allocation, scored, vectors)
+    trace_by_key = {item.key: item for item in version_traces}
+    for row in row_list:
+        trace = trace_by_key.get(row['key'])
+        if trace is not None:
+            row['revision'] = trace.revision
+            row['selected_revision'] = trace.revision
+            row['seal_cutoff'] = trace.cutoff
+            row['version_status'] = trace.status
     operating_rows = dispatch_service.operating_ledger(row_list)
     overtime = calibration_service.boundary_diagnostics(evaluated, 0.5)
     sector = calibration_service.sector_replay(evaluated, 0.5)
@@ -135,18 +168,34 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
     features_glance = feature_service.feature_evidence(state) + feature_service.measure_review(features)
     weight_rows = [{'量测': key, '取值': value} for key, value in kernel.evidence]
     ignored = [issue.evidence() for issue in intake.issues]
+    trace_data = [asdict(item) for item in version_traces]
+    trace_evidence = [
+        item.as_evidence() for item in version_traces
+        if len(item.candidate_revisions) > 1
+        or item.status != 'SELECTED'
+        or item.locked_from_earlier_window
+    ]
+    isolation_evidence = [{
+        '单号': item['key'], '作业区': item['zone'], '处置': '隔离',
+        '原因': item['reason'], '说明': item['evidence'],
+        '认定版次': item['revision'], '来源行': '、'.join(map(str, item['source_rows'])),
+        '复量工位': 0,
+    } for item in live_isolated]
     details = [
         stage_at(0, f'接收 {intake.source_rows} 条，采用 {len(intake.entries)} 条', intake_service.preliminary_evidence(intake), ignored),
-        stage_at(1, f'拟合 {len(windows.train)} 条，校准 {len(windows.calibration)} 条，回放 {len(windows.replay)} 条', cohort_service.window_evidence(windows) + cohort_service.readiness_evidence(windows, as_of)),
+        stage_at(1, f'拟合 {len(windows.train)} 条，校准 {len(windows.calibration)} 条，回放 {len(windows.replay)} 条', cohort_service.window_evidence(windows) + cohort_service.readiness_evidence(windows, as_of) + trace_evidence),
         stage_at(2, '特征转换版本 ' + state.fingerprint, features_glance),
         stage_at(3, kernel.name, weight_rows + model_service.inspection_rows(kernel, features) + comparison_rows(scored)),
         stage_at(4, f'{fitted_calibration.method} · {performance.status} · {performance.count} 条回放实绩', calibration_service.calibration_evidence(performance) + [overtime] + sector),
         stage_at(5, f'{drift.status} · {len(drift.domain)} 张单据需外推判读', monitor_service.shift_evidence(drift, coverage) + operating_shift),
-        stage_at(6, f'本班占用 {allocation.capacity-allocation.balance} / {allocation.capacity} 个工位单位', dispatch_service.action_evidence(allocation) + dispatch_service.operating_group(checked_live, allocation)),
+        stage_at(6, f'本班占用 {allocation.capacity-allocation.balance} / {allocation.capacity} 个工位单位；隔离 {len(live_isolated)} 单不占工位', isolation_evidence + dispatch_service.action_evidence(allocation) + dispatch_service.operating_group(checked_live, allocation)),
         stage_at(7, f'处置凭证 {closed.stamp} · 额度守恒', audit_service.reconciliation_evidence(closed) + field_evidence['执行业务单']),
     ]
     details[6]['operating_rows'] = operating_rows
     details[6]['operating_title'] = '增项附件核对单'
+    details[6]['isolated_orders'] = list(live_isolated)
+    details[7]['isolated_orders'] = list(live_isolated)
+    details[1]['version_traces'] = trace_data
     points = [{'label': row['key'], 'value': row['estimate'], 'state': row['state'], 'zone': row['zone'],
                'upper': row['interval'], 'cost': row['cost']} for row in sorted(row_list, key=lambda row: row['key'])]
     def estimate(vector):
@@ -158,12 +207,18 @@ def execute(documents, capacity=12, mode='balanced', *, as_of=96):
         current = vectors[row['key']]
         row['alternatives'] = feature_service.render_interventions(current, state, estimate)
         row['joint_experiments'] = feature_service.render_joint_experiments(current,state,estimate)
+    details[7]['records'].extend(isolation_evidence)
     details[7]['records'].extend(audit_service.site_checklist(row_list))
     details[7]['records'].extend(audit_service.intervention_summary(row_list))
+    isolated_public = list(live_isolated)
     overview_report = {'capacity' : capacity, 'mode': mode, 'as_of': as_of, 'sample_hash': closed.batch_hash,
               'policy_hash': closed.policy_hash, 'feature_stamp': state.fingerprint,
               'model': kernel.name, 'run_id': closed.stamp, 'object_name': DISPLAY['object_name'],
               'unit': DISPLAY['unit'], 'sections': details, 'flow_counts': list(states.items()),
+              'isolated': isolated_public,
+              'isolated_orders': isolated_public, 'isolated_rows': isolated_public,
+              'isolation_orders': isolated_public, 'quarantined_orders': isolated_public,
+              'version_traces': trace_data,
               'measures': {'extra_pct': ('增项金额占比', '%'),
  'revisions': ('工程量签单修订', '次'),
  'photos': ('抽验影像证据', '张'),

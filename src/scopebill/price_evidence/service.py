@@ -22,11 +22,16 @@ def policy_fingerprint(capacity, mode, feature_id, model_kind):
     return blake2s(emit_bytes(contract),digest_size=8).hexdigest()
 
 
-def check_flow(intake, windows, dispatched):
+def check_flow(intake, windows, dispatched, known_key_count=None, live_isolated=()):
     expected = Counter(note.key for note in windows.live)
     outcome = Counter(entry.key for entry in dispatched.jobs)
     if expected != outcome:
         raise ArithmeticError('当班单据和执行单不一致')
+    isolated_keys = {row['key'] for row in live_isolated}
+    if isolated_keys & set(outcome):
+        raise ArithmeticError('隔离单不得占用复核工位')
+    if any(row.get('capacity_cost', 0) != 0 or row.get('occupies_capacity', False) for row in live_isolated):
+        raise ArithmeticError('隔离单必须保持零工位占用')
     actual_used = defaultdict(int)
     phases = Counter()
     for item in dispatched.jobs:
@@ -36,7 +41,14 @@ def check_flow(intake, windows, dispatched):
     if actual_used != dict(dispatched.used_by_group):
         raise ArithmeticError('各区记录的任务工位数不一致')
     spend = sum(actual_used.values())
-    if sum(len(rows) for _,rows in windows.partitions()) + len(windows.excluded) != len(intake.entries):
+    window_accounted = sum(len(rows) for _,rows in windows.partitions()) + len(windows.excluded)
+    # Legacy callers build windows from intake.entries, where current highest
+    # revision conflicts have no DecodeResult entry.  Versioned callers pass
+    # every accepted key and must account for each exactly once.
+    if known_key_count is not None:
+        if window_accounted != known_key_count:
+            raise ArithmeticError('成熟窗口记录和版次清册数不同')
+    elif window_accounted != len(intake.entries):
         raise ArithmeticError('成熟窗口记录和进站单据数不同')
     if len(intake.entries) + len(intake.issues) != intake.source_rows:
         raise ArithmeticError('进站隔离行缺失')
@@ -44,11 +56,20 @@ def check_flow(intake, windows, dispatched):
                        dispatched.capacity,spend,dispatched.balance,tuple(sorted(phases.items())))
 
 
-def close_batch(dataset,intake,windows,dispatched,feature_id,model_kind,mode):
-    summarized=check_flow(intake,windows,dispatched)
+def close_batch(dataset,intake,windows,dispatched,feature_id,model_kind,mode,
+                known_key_count=None, live_isolated=()):
+    summarized=check_flow(
+        intake,windows,dispatched,
+        known_key_count=known_key_count,live_isolated=live_isolated,
+    )
     origin=data_fingerprint(dataset)
     policy=policy_fingerprint(dispatched.capacity,mode,feature_id,model_kind)
-    entries=tuple((row.key,row.state,row.cost,row.reason,row.estimate) for row in dispatched.jobs)
+    entries = [(row.key,row.state,row.cost,row.reason,row.estimate) for row in dispatched.jobs]
+    entries.extend(
+        (row['key'], row['state'], 0, row['reason'], None)
+        for row in live_isolated
+    )
+    entries = tuple(entries)
     with_rows=tuple(sha256(emit_bytes(row)).hexdigest() for row in entries)
     stamp=blake2s(emit_bytes((origin,policy,with_rows,asdict(summarized))),digest_size=8).hexdigest()
     return BatchReceipt(stamp,origin,policy,summarized,entries)
